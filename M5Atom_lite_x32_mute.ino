@@ -3,9 +3,9 @@
  * the device subscribes to the channel to display mute / unmute status changes
  * if no button is pressed for some time (idle), the esp32 goes into deep sleep mode and is woken up again by pressing the button
  * (the deep sleep mode can also be achieved by pressing the button for more than 2 seconds)
- * 
+ *
  * the code is aligned to run on an esp32 "M5Stack Atom Light" which has a single button, a rgb led and wifi https://shop.m5stack.com/products/atom-lite-esp32-development-kit
- * 
+ *
  * see also "UNOFFICIAL X32/M32 OSC REMOTE PROTOCOL" by Patrick-Gilles Maillot https://sites.google.com/site/patrickmaillot/ for detailed information of Behringers X32 / Midas M32 OSC protocol
 */
 #include <M5Atom.h> // https://github.com/m5stack/m5-docs/blob/master/docs/en/core/atom_lite.md
@@ -15,36 +15,38 @@
 
 #include "config.h"
 
-const IPAddress X32_IP;
-const unsigned int x32Port = X32_PORT;
+const IPAddress x32IP(X32_IP);
+const uint16_t x32Port = X32_PORT;
+
+const unsigned long idleTimeout = IDLE_SECONDS * 1000UL;
+const unsigned long buttonSleepTime = BUTTON_GO_TO_SLEEP_SECONDS * 1000UL;
+const unsigned long wifiTimeout = WIFI_TIMEOUT_SECONDS * 1000UL;
+const unsigned long subscribeRenewInterval = 9000; // X32 subscriptions expire after 10 seconds
 
 WiFiUDP udp;
 
 OSCMessage msgSubscribe("/subscribe");
-OSCMessage msg(OSC_CHANNEL);
-OSCMessage msgReceive;
+OSCMessage msgSend(OSC_CHANNEL);
 
 bool mute = true;
-int loopCounter = 0;
-int idleTime = IDLE_SECONDS * 10;
-int receivedPacketSize = 0;
 
 unsigned long lastSubscribeCommand = 0;
-unsigned long buttonTime = BUTTON_GO_TO_SLEEP_SECONDS * 1000;
+unsigned long lastActivity = 0;
 unsigned long buttonPressedTime = 0;
 
 void setup() {
-  Serial.begin(115200);
   M5.begin(true, false, true);
 
   delay(50);
 
-  esp_sleep_enable_ext0_wakeup(GPIO_NUM_39, 0);
+  esp_sleep_enable_ext0_wakeup(GPIO_NUM_39, 0); // wake up when the button (GPIO 39) is pressed
 
-  const char* ssid = WLAN_SSID;
-  const char* password = WLAN_PASSWORD;
-  WiFi.begin(ssid, password);
+  WiFi.begin(WLAN_SSID, WLAN_PASSWORD);
+  unsigned long wifiConnectStart = millis();
   while (WiFi.status() != WL_CONNECTED) {
+    if (millis() - wifiConnectStart > wifiTimeout) {
+      goToSleep(); // don't drain the battery if the network is unreachable
+    }
     connectingWiFi(250);
   }
 
@@ -52,27 +54,16 @@ void setup() {
   msgSubscribe.add(OSC_SUBSCRIBE_UPDATES);
 
   udp.begin(x32Port);
-  subscribe();
+  sendSubscribe();
+
+  lastActivity = millis();
 
   delay(200);
 }
 
 void loop() {
-  subscribe();
-
-  receivedPacketSize = udp.parsePacket();
-  if (receivedPacketSize > 0) {
-    while (receivedPacketSize--) {
-      msgReceive.fill(udp.read());
-    }
-
-    if (!msgReceive.hasError()) {
-      msgReceive.dispatch(OSC_CHANNEL, receive);
-    }
-
-    msgReceive.empty();
-  }
-
+  renewSubscription();
+  receiveOSC();
 
   M5.update();
 
@@ -81,58 +72,78 @@ void loop() {
       buttonPressedTime = millis();
     }
   }
-  else {
-    if (!M5.Btn.isPressed()) {
-      unsigned long diff = millis() - buttonPressedTime;
+  else if (!M5.Btn.isPressed()) {
+    unsigned long pressedDuration = millis() - buttonPressedTime;
 
-      if (diff > buttonTime) {
-        goToSleep();
-      }
-      else {
-        if (mute) {
-          send(OSC_UNMUTE);
-        }
-        else {
-          send(OSC_MUTE);
-        }
-      }
-
-      loopCounter = 0;
-      buttonPressedTime = 0;
+    if (pressedDuration > buttonSleepTime) {
+      goToSleep();
     }
+    else {
+      send(mute ? OSC_UNMUTE : OSC_MUTE);
+    }
+
+    lastActivity = millis();
+    buttonPressedTime = 0;
   }
 
-
-  if (loopCounter++ > idleTime) {
+  if (millis() - lastActivity > idleTimeout) {
     goToSleep();
   }
 
   delay(100);
 }
 
-void subscribe() {
-  if (millis() - lastSubscribeCommand > 9000) {
-    lastSubscribeCommand = millis();
+void renewSubscription() {
+  if (millis() - lastSubscribeCommand > subscribeRenewInterval) {
+    sendSubscribe();
+  }
+}
 
-    udp.beginPacket(x32IP, x32Port);
-    msgSubscribe.send(udp);
-    udp.endPacket();
+void sendSubscribe() {
+  lastSubscribeCommand = millis();
+
+  udp.beginPacket(x32IP, x32Port);
+  msgSubscribe.send(udp);
+  udp.endPacket();
+}
+
+void receiveOSC() {
+  int packetSize = udp.parsePacket();
+  if (packetSize <= 0) {
+    return;
+  }
+
+  OSCMessage msgReceive;
+  uint8_t buffer[64];
+
+  while (packetSize > 0) {
+    int bytesRead = udp.read(buffer, min(packetSize, (int) sizeof(buffer)));
+    if (bytesRead <= 0) {
+      break;
+    }
+
+    msgReceive.fill(buffer, bytesRead);
+    packetSize -= bytesRead;
+  }
+
+  if (!msgReceive.hasError()) {
+    msgReceive.dispatch(OSC_CHANNEL, receive);
   }
 }
 
 void send(int value) {
-  msg.add(value);
+  msgSend.add(value);
 
   udp.beginPacket(x32IP, x32Port);
-  msg.send(udp);
+  msgSend.send(udp);
   udp.endPacket();
 
-  msg.empty();
+  msgSend.empty();
 }
 
-void receive(OSCMessage &msg) {
-  if (msg.isInt(0)) {
-    switch (msg.getInt(0)) {
+void receive(OSCMessage &received) {
+  if (received.isInt(0)) {
+    switch (received.getInt(0)) {
       case OSC_MUTE:
         mute = true;
         led(CMUTE);
@@ -144,7 +155,7 @@ void receive(OSCMessage &msg) {
       default:
         led(CPINK);
     }
-    Serial.println(msg.getInt(0));
+    Serial.println(received.getInt(0));
   }
 }
 
